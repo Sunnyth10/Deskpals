@@ -22,7 +22,7 @@ import {
   shell,
   Notification as ElectronNotification,
 } from 'electron';
-import { execFileSync, spawn } from 'child_process';
+import { execFile, execFileSync, spawn } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import {
@@ -281,6 +281,28 @@ const suspendReasons = new Set<string>();
 let fullscreenWatcher: ReturnType<typeof spawn> | null = null;
 let appUpdater: AppUpdater | null = null;
 
+let cachedWin32ForegroundTitle: string | null = null;
+let fetchingWin32Foreground = false;
+let lastWin32ForegroundFetch = 0;
+
+function updateWin32ForegroundTitle(): void {
+  const now = Date.now();
+  if (fetchingWin32Foreground || now - lastWin32ForegroundFetch < 3000) return;
+  fetchingWin32Foreground = true;
+  lastWin32ForegroundFetch = now;
+  const ps =
+    'Add-Type @"\nusing System; using System.Runtime.InteropServices; using System.Text;\n' +
+    'public class Win { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();\n' +
+    '[DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count); }\n' +
+    '"@\n$h = [Win]::GetForegroundWindow(); $b = New-Object System.Text.StringBuilder 256; [Win]::GetWindowText($h, $b, 256) | Out-Null; $b.ToString()';
+  execFile('powershell.exe', ['-NoProfile', '-Command', ps], { encoding: 'utf8', timeout: 3000 }, (err, stdout) => {
+    fetchingWin32Foreground = false;
+    if (!err && stdout) {
+      cachedWin32ForegroundTitle = stdout.trim() || null;
+    }
+  });
+}
+
 function currentForegroundAppInfo(): { bundleId: string | null; name: string | null } {
   if (process.platform === 'darwin') {
     try {
@@ -301,21 +323,8 @@ function currentForegroundAppInfo(): { bundleId: string | null; name: string | n
       return { bundleId: null, name: null };
     }
   } else if (process.platform === 'win32') {
-    try {
-      const ps =
-        'Add-Type @"\nusing System; using System.Runtime.InteropServices; using System.Text;\n' +
-        'public class Win { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();\n' +
-        '[DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count); }\n' +
-        '"@\n$h = [Win]::GetForegroundWindow(); $b = New-Object System.Text.StringBuilder 256; [Win]::GetWindowText($h, $b, 256) | Out-Null; $b.ToString()';
-      const title = execFileSync('powershell.exe', ['-NoProfile', '-Command', ps], {
-        encoding: 'utf8',
-        timeout: 1500,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim();
-      return { bundleId: null, name: title || null };
-    } catch {
-      return { bundleId: null, name: null };
-    }
+    updateWin32ForegroundTitle();
+    return { bundleId: null, name: cachedWin32ForegroundTitle };
   }
   return { bundleId: null, name: null };
 }
@@ -1186,38 +1195,47 @@ ipcMain.on(IPC_CHANNELS.OVERLAY_READY, () => {
 
 ipcMain.on(IPC_CHANNELS.OVERLAY_INTERACTIVE, (_e, interactive: boolean) => {
   if (!win || win.isDestroyed()) return;
-  if (dashboardWin && !dashboardWin.isDestroyed() && dashboardWin.isFocused()) {
-    foregroundAppBundleId = null;
-  } else {
-    if (interactive && !companionGrabbed) foregroundAppBundleId = currentForegroundAppInfo().bundleId;
-    if (!interactive && !companionGrabbed) foregroundAppBundleId = null;
-  }
+  // While companion is being held, overlay MUST remain interactive
+  if (companionGrabbed) return;
   win.setIgnoreMouseEvents(!interactive, { forward: true });
 });
 
 ipcMain.on(IPC_CHANNELS.OVERLAY_GRAB, (_e, grabbed: boolean) => {
   if (grabbed) {
-    if (dashboardWin && !dashboardWin.isDestroyed() && dashboardWin.isFocused()) {
-      foregroundAppBundleId = null;
-    } else if (!companionGrabbed && !foregroundAppBundleId) {
-      foregroundAppBundleId = currentForegroundAppInfo().bundleId;
-    }
     companionGrabbed = true;
+    if (win && !win.isDestroyed()) {
+      win.setIgnoreMouseEvents(false);
+    }
+    if (process.platform === 'darwin') {
+      if (dashboardWin && !dashboardWin.isDestroyed() && dashboardWin.isFocused()) {
+        foregroundAppBundleId = null;
+      } else if (!foregroundAppBundleId) {
+        foregroundAppBundleId = currentForegroundAppInfo().bundleId;
+      }
+    }
     return;
   }
   if (!companionGrabbed) return;
   companionGrabbed = false;
-  restoreForegroundApp();
+  if (process.platform === 'darwin') {
+    restoreForegroundApp();
+  }
 });
 
 ipcMain.on(IPC_CHANNELS.OVERLAY_MENU, () => {
   if (!win || win.isDestroyed()) return;
-  if (!dashboardWin || dashboardWin.isDestroyed() || !dashboardWin.isVisible()) {
-    if (!foregroundAppBundleId) foregroundAppBundleId = currentForegroundAppInfo().bundleId;
+  if (process.platform === 'darwin') {
+    if (!dashboardWin || dashboardWin.isDestroyed() || !dashboardWin.isVisible()) {
+      if (!foregroundAppBundleId) foregroundAppBundleId = currentForegroundAppInfo().bundleId;
+    }
   }
   buildMenu().popup({
     window: win,
-    callback: () => restoreForegroundApp(),
+    callback: () => {
+      if (process.platform === 'darwin') {
+        restoreForegroundApp();
+      }
+    },
   });
 });
 

@@ -29,6 +29,7 @@ export class OverlayPointerHost {
   private cursor: { x: number; y: number } | null = null;
   private disposed = false;
   private lyricsMode = false;
+  private leaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(
     private readonly canvas: HTMLCanvasElement,
@@ -44,6 +45,8 @@ export class OverlayPointerHost {
     window.addEventListener('pointerdown', this.onDown, true);
     window.addEventListener('pointerup', this.onUp, true);
     window.addEventListener('pointercancel', this.onCancel, true);
+    window.addEventListener('mouseup', this.onMouseUp, true);
+    this.canvas.addEventListener('lostpointercapture', this.onLostPointerCapture);
     window.addEventListener('contextmenu', this.onContext, true);
     window.addEventListener('blur', this.onBlur);
   }
@@ -66,25 +69,48 @@ export class OverlayPointerHost {
     return null;
   }
 
-  private topmostNear(x: number, y: number): InteractiveCompanion | null {
-    const direct = this.topmostAt(x, y);
-    if (direct) return direct;
-    // Expand hover activation slightly so the first click near a sprite's edge
-    // reaches the overlay. Pointer-down continues to use exact hit-testing.
-    for (const radius of [3, 6]) {
+  private findNearCompanion(x: number, y: number): { companion: InteractiveCompanion; x: number; y: number } | null {
+    if (this.lyricsMode) return null;
+    // Check small expanded radii to cover cursor edge interactions
+    for (const radius of [3, 6, 10]) {
       for (let i = 0; i < 16; i++) {
         const angle = (Math.PI * 2 * i) / 16;
-        const near = this.topmostAt(x + Math.cos(angle) * radius, y + Math.sin(angle) * radius);
-        if (near) return near;
+        const nx = x + Math.cos(angle) * radius;
+        const ny = y + Math.sin(angle) * radius;
+        const near = this.topmostAt(nx, ny);
+        if (near) return { companion: near, x: nx, y: ny };
       }
     }
     return null;
   }
 
+  private topmostNear(x: number, y: number): InteractiveCompanion | null {
+    const direct = this.topmostAt(x, y);
+    if (direct) return direct;
+    return this.findNearCompanion(x, y)?.companion ?? null;
+  }
+
   private setInteractive(on: boolean): void {
-    if (on === this.interactive) return;
-    this.interactive = on;
-    this.api.setInteractive(on);
+    if (on) {
+      if (this.leaveTimer !== null) {
+        clearTimeout(this.leaveTimer);
+        this.leaveTimer = null;
+      }
+      if (!this.interactive) {
+        this.interactive = true;
+        this.api.setInteractive(true);
+      }
+    } else {
+      if (!this.interactive) return;
+      if (this.leaveTimer !== null) return;
+      // 80ms hysteresis to avoid thrashing setIgnoreMouseEvents on rapid cursor jitter/edge crossing
+      this.leaveTimer = setTimeout(() => {
+        this.leaveTimer = null;
+        if (this.active) return;
+        this.interactive = false;
+        this.api.setInteractive(false);
+      }, 80);
+    }
   }
 
   /** Re-evaluate hover with the last known cursor position (call once per frame). */
@@ -103,12 +129,23 @@ export class OverlayPointerHost {
 
   private readonly onHover = (e: MouseEvent): void => {
     this.cursor = { x: e.clientX, y: e.clientY };
-    if (!this.active) this.recheck();
+    if (this.active) {
+      if (e.buttons === 0) {
+        this.finish();
+      }
+      return;
+    }
+    this.recheck();
   };
 
   private readonly onMove = (e: PointerEvent): void => {
     this.cursor = { x: e.clientX, y: e.clientY };
     if (!this.active) return;
+    // Safety check: if button released without pointerup (e.g. outside window bounds)
+    if (e.buttons === 0) {
+      this.finish(e);
+      return;
+    }
     this.active.pointerMove(e.clientX, e.clientY);
     this.canvas.style.cursor = this.active.isGrabbed() ? 'grabbing' : 'grab';
     e.preventDefault();
@@ -122,8 +159,22 @@ export class OverlayPointerHost {
       e.preventDefault();
       return;
     }
-    const hero = this.topmostAt(e.clientX, e.clientY);
-    if (!hero || !hero.pointerDown(e.clientX, e.clientY)) return;
+
+    let hero = this.topmostAt(e.clientX, e.clientY);
+    let downOk = hero ? hero.pointerDown(e.clientX, e.clientY) : false;
+
+    // If exact point missed or rejected (e.g. clicked near edge where grab cursor was active),
+    // probe nearby points to ensure grabbing feels responsive and seamless.
+    if (!downOk) {
+      const near = this.findNearCompanion(e.clientX, e.clientY);
+      if (near) {
+        hero = near.companion;
+        downOk = hero.pointerDown(near.x, near.y);
+      }
+    }
+
+    if (!hero || !downOk) return;
+
     this.active = hero;
     this.api.setGrabbed(true);
     this.onGrab(hero);
@@ -137,14 +188,22 @@ export class OverlayPointerHost {
   private readonly onUp = (e: PointerEvent): void => {
     if (!this.active) return;
     e.preventDefault();
-    this.active.pointerUp();
     this.finish(e);
   };
 
   private readonly onCancel = (e: PointerEvent): void => {
     if (!this.active) return;
-    this.active.cancelInteraction();
+    this.finish(e, true);
+  };
+
+  private readonly onMouseUp = (e: MouseEvent): void => {
+    if (!this.active) return;
     this.finish(e);
+  };
+
+  private readonly onLostPointerCapture = (): void => {
+    if (!this.active) return;
+    this.finish();
   };
 
   private readonly onContext = (e: MouseEvent): void => {
@@ -155,28 +214,40 @@ export class OverlayPointerHost {
 
   private readonly onBlur = (): void => {
     if (!this.active) return;
-    this.active.cancelInteraction();
-    this.finish();
+    this.finish(undefined, true);
   };
 
-  private finish(e?: PointerEvent): void {
-    if (e) {
+  private finish(e?: PointerEvent | MouseEvent, cancelled = false): void {
+    if (this.active) {
+      if (cancelled) {
+        try { this.active.cancelInteraction(); } catch { /* ignore */ }
+      } else {
+        try { this.active.pointerUp(); } catch { /* ignore */ }
+      }
+      this.active = null;
+    }
+    if (e && 'pointerId' in e && typeof e.pointerId === 'number') {
       try { this.canvas.releasePointerCapture(e.pointerId); } catch { /* already released */ }
     }
-    this.active = null;
     this.canvas.style.cursor = '';
-    this.recheck();
-    this.onChange();
     this.api.setGrabbed(false);
+    this.onChange();
+    this.recheck();
   }
 
   /** Drop any held companion and go click-through (used when pausing). */
   public release(): void {
-    if (this.active) {
-      this.active.cancelInteraction();
-      this.finish();
+    if (this.leaveTimer !== null) {
+      clearTimeout(this.leaveTimer);
+      this.leaveTimer = null;
     }
-    this.setInteractive(false);
+    if (this.active) {
+      this.finish(undefined, true);
+    }
+    if (this.interactive) {
+      this.interactive = false;
+      this.api.setInteractive(false);
+    }
   }
 
   public dispose(): void {
@@ -188,6 +259,8 @@ export class OverlayPointerHost {
     window.removeEventListener('pointerdown', this.onDown, true);
     window.removeEventListener('pointerup', this.onUp, true);
     window.removeEventListener('pointercancel', this.onCancel, true);
+    window.removeEventListener('mouseup', this.onMouseUp, true);
+    this.canvas.removeEventListener('lostpointercapture', this.onLostPointerCapture);
     window.removeEventListener('contextmenu', this.onContext, true);
     window.removeEventListener('blur', this.onBlur);
   }

@@ -183,8 +183,19 @@ export class AppUpdater {
 
     this.isDownloading = true;
     const asset = this.matchedAsset;
+
+    // Security: Validate trusted GitHub release asset download URL
+    if (
+      !asset.browser_download_url.startsWith('https://github.com/Sunnyth10/Deskpals/releases/download/') &&
+      !asset.browser_download_url.startsWith('https://objects.githubusercontent.com/')
+    ) {
+      throw new Error(`Untrusted download origin: ${asset.browser_download_url}`);
+    }
+
+    // Security: Prevent path traversal by extracting clean basename
+    const safeFilename = path.basename(asset.name);
     const destDir = app.getPath('temp');
-    const destPath = path.join(destDir, asset.name);
+    const destPath = path.join(destDir, safeFilename);
 
     this.updateStatus({
       status: 'downloading',

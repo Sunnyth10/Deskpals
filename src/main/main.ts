@@ -19,6 +19,7 @@ import {
   nativeImage,
   screen,
   powerMonitor,
+  shell,
   Notification as ElectronNotification,
 } from 'electron';
 import { execFileSync, spawn } from 'child_process';
@@ -378,11 +379,19 @@ function createOverlay(): void {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
       backgroundThrottling: true,
     },
   });
   win = overlay;
   overlay.setFocusable(false);
+
+  // Security: deny all window open requests and prevent external navigation
+  overlay.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  overlay.webContents.on('will-navigate', (event) => {
+    event.preventDefault();
+  });
 
   overlay.setAlwaysOnTop(true, 'floating');
   overlay.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: false });
@@ -452,8 +461,27 @@ function openDashboard(tab?: DashboardTab): void {
     webPreferences: {
       preload: path.join(__dirname, 'dashboardPreload.js'),
       contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
       backgroundThrottling: true,
     },
+  });
+
+  // Security: only allow opening trusted https URLs in user's external browser; prevent window navigation
+  dashboardWin.webContents.setWindowOpenHandler(({ url }) => {
+    if (url.startsWith('https://')) {
+      void shell.openExternal(url);
+    }
+    return { action: 'deny' };
+  });
+
+  dashboardWin.webContents.on('will-navigate', (event, url) => {
+    if (!url.startsWith('file://')) {
+      event.preventDefault();
+      if (url.startsWith('https://')) {
+        void shell.openExternal(url);
+      }
+    }
   });
 
   dashboardWin.loadFile(path.join(__dirname, 'dashboard.html'));
